@@ -134,6 +134,11 @@ def _worker_memory_max_bytes() -> int:
             parsed_cfg = int(val) * 1024 * 1024
             if parsed_cfg >= _MIN_WORKER_MEMORY_MAX_BYTES:
                 config_bound = parsed_cfg
+                logger.debug(
+                    "Worker memory limit: using config terminal.worker_memory_max_mb=%r MiB (%d bytes)",
+                    val,
+                    config_bound,
+                )
             else:
                 logger.warning(
                     "Ignoring terminal.worker_memory_max_mb=%r; "
@@ -149,6 +154,8 @@ def _worker_memory_max_bytes() -> int:
     else:
         # --- Step 2: automatic safe bound ----------------------------------
         candidates: List[int] = []
+        cgroup_limit_found: Optional[int] = None
+        physical_bound_found: Optional[int] = None
         try:
             for line in Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines():
                 if line.startswith("0::"):
@@ -160,6 +167,7 @@ def _worker_memory_max_bytes() -> int:
                         cgroup_limit = int(raw_limit)
                         if cgroup_limit >= _MIN_WORKER_MEMORY_MAX_BYTES:
                             candidates.append(cgroup_limit)
+                            cgroup_limit_found = cgroup_limit
                     break
         except (OSError, ValueError):
             pass
@@ -173,10 +181,18 @@ def _worker_memory_max_bytes() -> int:
                 max(_MIN_WORKER_MEMORY_MAX_BYTES, physical_bytes // 2),
             )
             candidates.append(physical_bound)
+            physical_bound_found = physical_bound
         except (OSError, ValueError, TypeError):
             pass
 
         base_limit = min(candidates) if candidates else _DEFAULT_WORKER_MEMORY_MAX_BYTES
+        logger.debug(
+            "Worker memory limit: auto safe bound — cgroup_memory_max=%s, "
+            "physical_half=%s, selected=%d bytes",
+            f"{cgroup_limit_found} bytes" if cgroup_limit_found is not None else "unavailable",
+            f"{physical_bound_found} bytes" if physical_bound_found is not None else "unavailable",
+            base_limit,
+        )
 
     # --- Step 3: TERMINAL_LOCAL_MEMORY_MAX_MB tightening guard (env var) --
     override = os.getenv("TERMINAL_LOCAL_MEMORY_MAX_MB", "").strip()
@@ -184,6 +200,14 @@ def _worker_memory_max_bytes() -> int:
         try:
             parsed = int(override) * 1024 * 1024
             if parsed >= _MIN_WORKER_MEMORY_MAX_BYTES:
+                if parsed < base_limit:
+                    logger.debug(
+                        "Worker memory limit: TERMINAL_LOCAL_MEMORY_MAX_MB=%r tightens "
+                        "base limit from %d to %d bytes",
+                        override,
+                        base_limit,
+                        parsed,
+                    )
                 base_limit = min(base_limit, parsed)
             else:
                 logger.warning(
@@ -200,6 +224,7 @@ def _worker_memory_max_bytes() -> int:
                 _MIN_WORKER_MEMORY_MAX_BYTES // (1024 * 1024),
             )
 
+    logger.debug("Worker memory limit: final MemoryMax=%d bytes (%d MiB)", base_limit, base_limit // (1024 * 1024))
     return base_limit
 
 
