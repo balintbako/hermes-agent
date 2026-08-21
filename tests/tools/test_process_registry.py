@@ -2139,8 +2139,92 @@ class TestSystemdCgroupIsolation:
             "sysconf",
             lambda *_args: (_ for _ in ()).throw(OSError("no sysconf")),
         )
-
+        # Config unavailable → base = _DEFAULT_WORKER_MEMORY_MAX_BYTES (1 GiB).
+        # Env override is 999999 MiB >> 1 GiB, so min() keeps the default.
         assert pr._worker_memory_max_bytes() == pr._DEFAULT_WORKER_MEMORY_MAX_BYTES
+
+    def test_worker_memory_max_mb_config_raises_limit(self, monkeypatch):
+        """terminal.worker_memory_max_mb in config.yaml raises the worker limit."""
+        import tools.process_registry as pr
+
+        config_mb = 8192  # 8 GiB — above the default 4 GiB cap
+        monkeypatch.setattr(
+            pr.Path,
+            "read_text",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("no cgroup")),
+        )
+        monkeypatch.setattr(
+            pr.os,
+            "sysconf",
+            lambda *_args: (_ for _ in ()).throw(OSError("no sysconf")),
+        )
+        with patch(
+            "hermes_cli.config.read_raw_config",
+            return_value={"terminal": {"worker_memory_max_mb": config_mb}},
+        ), patch(
+            "hermes_cli.config.cfg_get",
+            return_value=config_mb,
+        ):
+            result = pr._worker_memory_max_bytes()
+
+        assert result == config_mb * 1024 * 1024
+
+    def test_worker_memory_max_mb_config_tightened_by_env_override(self, monkeypatch):
+        """TERMINAL_LOCAL_MEMORY_MAX_MB tightens config-raised limit but cannot widen it."""
+        import tools.process_registry as pr
+
+        config_mb = 4096  # 4 GiB via config
+        env_mb = 512      # env var tightens to 512 MiB
+
+        monkeypatch.setenv("TERMINAL_LOCAL_MEMORY_MAX_MB", str(env_mb))
+        monkeypatch.setattr(
+            pr.Path,
+            "read_text",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("no cgroup")),
+        )
+        monkeypatch.setattr(
+            pr.os,
+            "sysconf",
+            lambda *_args: (_ for _ in ()).throw(OSError("no sysconf")),
+        )
+        with patch(
+            "hermes_cli.config.read_raw_config",
+            return_value={"terminal": {"worker_memory_max_mb": config_mb}},
+        ), patch(
+            "hermes_cli.config.cfg_get",
+            return_value=config_mb,
+        ):
+            result = pr._worker_memory_max_bytes()
+
+        assert result == env_mb * 1024 * 1024
+
+    def test_worker_memory_max_mb_config_below_minimum_is_rejected(self, monkeypatch):
+        """terminal.worker_memory_max_mb values below 64 MiB are rejected with a warning."""
+        import tools.process_registry as pr
+
+        monkeypatch.setattr(
+            pr.Path,
+            "read_text",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("no cgroup")),
+        )
+        monkeypatch.setattr(
+            pr.os,
+            "sysconf",
+            lambda *_args: (_ for _ in ()).throw(OSError("no sysconf")),
+        )
+        with patch(
+            "hermes_cli.config.read_raw_config",
+            return_value={"terminal": {"worker_memory_max_mb": 32}},
+        ), patch(
+            "hermes_cli.config.cfg_get",
+            return_value=32,
+        ), patch("tools.process_registry.logger.warning") as warning:
+            result = pr._worker_memory_max_bytes()
+
+        warning.assert_called_once()
+        assert "worker_memory_max_mb" in warning.call_args[0][0]
+        # Falls back to default when config value is rejected
+        assert result == pr._DEFAULT_WORKER_MEMORY_MAX_BYTES
 
     def test_kill_recovered_detached_already_exited_stops_persisted_scope(
         self, registry, monkeypatch

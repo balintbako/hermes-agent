@@ -106,28 +106,93 @@ _WORKER_MEMORY_MAX_CAP_BYTES = 4 * 1024 * 1024 * 1024
 
 
 def _worker_memory_max_bytes() -> int:
-    """Return a finite per-worker cgroup limit without widening host risk.
+    """Return a finite per-worker cgroup limit for systemd-run worker scopes.
 
-    The proposed local-memory-guard environment override is honored when it
-    tightens the safe bound, so this isolation composes with PR #57121 instead
-    of inventing a second knob.  An oversized override cannot widen host risk.
-    Otherwise retain the tighter of the gateway's current cgroup-v2
-    ``memory.max`` and half of physical RAM, capped at 4 GiB.  This keeps the
-    sibling worker outside the gateway cgroup while ensuring the worker cannot
-    consume memory up to the enclosing user slice or host limit.
+    Resolution order (first applicable wins):
+
+    1. ``terminal.worker_memory_max_mb`` in ``config.yaml`` — explicit user
+       opt-in that may raise OR lower the automatic bound.  Values below
+       ``_MIN_WORKER_MEMORY_MAX_BYTES`` (64 MiB) are rejected with a warning.
+    2. Automatic safe bound — the tighter of the gateway's current cgroup-v2
+       ``memory.max`` and half of physical RAM, capped at 4 GiB.
+    3. ``_DEFAULT_WORKER_MEMORY_MAX_BYTES`` (1 GiB) when no cgroup/sysconf
+       information is available.
+
+    After the base limit is established, ``TERMINAL_LOCAL_MEMORY_MAX_MB`` is
+    applied as a tightening-only guard (``min``).  It can lower the final
+    limit but never raise it above the base.
     """
-    override_bound: Optional[int] = None
+    # --- Step 1: explicit config override (may widen or tighten) -----------
+    config_bound: Optional[int] = None
+    try:
+        from hermes_cli.config import read_raw_config, cfg_get, DEFAULT_CONFIG
+        cfg = read_raw_config()
+        val = cfg_get(cfg, "terminal", "worker_memory_max_mb")
+        if val is None:
+            val = DEFAULT_CONFIG.get("terminal", {}).get("worker_memory_max_mb")
+        if val is not None:
+            parsed_cfg = int(val) * 1024 * 1024
+            if parsed_cfg >= _MIN_WORKER_MEMORY_MAX_BYTES:
+                config_bound = parsed_cfg
+            else:
+                logger.warning(
+                    "Ignoring terminal.worker_memory_max_mb=%r; "
+                    "value must be at least %d MiB",
+                    val,
+                    _MIN_WORKER_MEMORY_MAX_BYTES // (1024 * 1024),
+                )
+    except Exception:
+        pass
+
+    if config_bound is not None:
+        base_limit = config_bound
+    else:
+        # --- Step 2: automatic safe bound ----------------------------------
+        candidates: List[int] = []
+        try:
+            for line in Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines():
+                if line.startswith("0::"):
+                    relative = line.partition("::")[2].lstrip("/")
+                    raw_limit = (
+                        Path("/sys/fs/cgroup") / relative / "memory.max"
+                    ).read_text(encoding="utf-8").strip()
+                    if raw_limit.isdigit():
+                        cgroup_limit = int(raw_limit)
+                        if cgroup_limit >= _MIN_WORKER_MEMORY_MAX_BYTES:
+                            candidates.append(cgroup_limit)
+                    break
+        except (OSError, ValueError):
+            pass
+
+        try:
+            physical_bytes = int(os.sysconf("SC_PHYS_PAGES")) * int(
+                os.sysconf("SC_PAGE_SIZE")
+            )
+            physical_bound = min(
+                _WORKER_MEMORY_MAX_CAP_BYTES,
+                max(_MIN_WORKER_MEMORY_MAX_BYTES, physical_bytes // 2),
+            )
+            candidates.append(physical_bound)
+        except (OSError, ValueError, TypeError):
+            pass
+
+        base_limit = min(candidates) if candidates else _DEFAULT_WORKER_MEMORY_MAX_BYTES
+
+    # --- Step 3: TERMINAL_LOCAL_MEMORY_MAX_MB tightening guard (env var) --
     override = os.getenv("TERMINAL_LOCAL_MEMORY_MAX_MB", "").strip()
     if override:
-        override_valid = False
         try:
             parsed = int(override) * 1024 * 1024
             if parsed >= _MIN_WORKER_MEMORY_MAX_BYTES:
-                override_bound = parsed
-                override_valid = True
+                base_limit = min(base_limit, parsed)
+            else:
+                logger.warning(
+                    "Ignoring invalid TERMINAL_LOCAL_MEMORY_MAX_MB=%r; "
+                    "expected an integer representing at least %d MiB",
+                    override,
+                    _MIN_WORKER_MEMORY_MAX_BYTES // (1024 * 1024),
+                )
         except ValueError:
-            pass
-        if not override_valid:
             logger.warning(
                 "Ignoring invalid TERMINAL_LOCAL_MEMORY_MAX_MB=%r; "
                 "expected an integer representing at least %d MiB",
@@ -135,36 +200,7 @@ def _worker_memory_max_bytes() -> int:
                 _MIN_WORKER_MEMORY_MAX_BYTES // (1024 * 1024),
             )
 
-    candidates: List[int] = []
-    try:
-        for line in Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines():
-            if line.startswith("0::"):
-                relative = line.partition("::")[2].lstrip("/")
-                raw_limit = (
-                    Path("/sys/fs/cgroup") / relative / "memory.max"
-                ).read_text(encoding="utf-8").strip()
-                if raw_limit.isdigit():
-                    cgroup_limit = int(raw_limit)
-                    if cgroup_limit >= _MIN_WORKER_MEMORY_MAX_BYTES:
-                        candidates.append(cgroup_limit)
-                break
-    except (OSError, ValueError):
-        pass
-
-    try:
-        physical_bytes = int(os.sysconf("SC_PHYS_PAGES")) * int(
-            os.sysconf("SC_PAGE_SIZE")
-        )
-        physical_bound = min(
-            _WORKER_MEMORY_MAX_CAP_BYTES,
-            max(_MIN_WORKER_MEMORY_MAX_BYTES, physical_bytes // 2),
-        )
-        candidates.append(physical_bound)
-    except (OSError, ValueError, TypeError):
-        pass
-
-    safe_bound = min(candidates) if candidates else _DEFAULT_WORKER_MEMORY_MAX_BYTES
-    return min(override_bound, safe_bound) if override_bound else safe_bound
+    return base_limit
 
 
 def _systemd_run_user_scope_available() -> bool:

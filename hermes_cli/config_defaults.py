@@ -489,6 +489,16 @@ DEFAULT_CONFIG = {
         # Enabled by default for non-local backends (SSH); local is always opt-in
         # via TERMINAL_LOCAL_PERSISTENT env var.
         "persistent_shell": True,
+        # cgroup memory.max for background worker processes spawned by
+        # systemd-run --user --scope (Linux gateway only).  When set to a
+        # positive integer (MiB), this value replaces the default safe bound
+        # (min(gateway cgroup memory.max, half RAM, 4 GiB)) and is applied as
+        # MemoryMax= on the transient worker scope.  Values below 64 MiB are
+        # rejected.  The TERMINAL_LOCAL_MEMORY_MAX_MB env var still acts as a
+        # per-process tightening guard and takes effect AFTER this config key,
+        # so it can only lower the final limit, never raise it.
+        # null (default) — use the automatic safe bound.
+        "worker_memory_max_mb": None,
     },
 
     "web": {
